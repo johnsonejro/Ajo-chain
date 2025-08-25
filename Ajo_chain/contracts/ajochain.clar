@@ -377,3 +377,171 @@
         )
     )
 )
+
+;; Read-only function: Get group information
+(define-read-only (get-group-info (group-id uint))
+    (map-get? groups group-id)
+)
+
+;; Read-only function: Get member status in a group
+(define-read-only (get-member-status
+        (group-id uint)
+        (member principal)
+    )
+    (map-get? group-members {
+        group-id: group-id,
+        member: member,
+    })
+)
+
+;; Read-only function: Get payout information for a round
+(define-read-only (get-payout-info
+        (group-id uint)
+        (round uint)
+    )
+    (map-get? payouts {
+        group-id: group-id,
+        round: round,
+    })
+)
+
+;; Read-only function: Get contribution for specific round and member
+(define-read-only (get-contribution-info
+        (group-id uint)
+        (round uint)
+        (member principal)
+    )
+    (map-get? round-contributions {
+        group-id: group-id,
+        round: round,
+        member: member,
+    })
+)
+
+;; Read-only function: Get next payout amount (after fees)
+(define-read-only (get-next-payout-amount (group-id uint))
+    (let ((group (map-get? groups group-id)))
+        (match group
+            group-info (let (
+                    (total-amount (* (get contribution-amount group-info)
+                        (get current-members group-info)
+                    ))
+                    (fee (/ (* total-amount (var-get contract-fee-rate)) u10000))
+                )
+                (- total-amount fee)
+            )
+            u0
+        )
+    )
+)
+
+;; Read-only function: Check if member is eligible for next payout
+(define-read-only (is-eligible-for-payout
+        (group-id uint)
+        (member principal)
+    )
+    (let ((member-info (map-get? group-members {
+            group-id: group-id,
+            member: member,
+        })))
+        (match member-info
+            info (not (get has-received-payout info))
+            false
+        )
+    )
+)
+
+;; Read-only function: Get total number of groups
+(define-read-only (get-total-groups)
+    (- (var-get next-group-id) u1)
+)
+
+;; Read-only function: Get group member by index
+(define-read-only (get-group-member-by-index
+        (group-id uint)
+        (index uint)
+    )
+    (map-get? group-member-list {
+        group-id: group-id,
+        index: index,
+    })
+)
+
+;; Read-only function: Check if round is ready for payout
+(define-read-only (is-round-ready-for-payout (group-id uint))
+    (let ((group (map-get? groups group-id)))
+        (match group
+            group-info (and
+                (is-eq (get status group-info) GROUP-STATUS-ACTIVE)
+                (>= (- stacks-block-height (get round-start-block group-info))
+                    CONTRIBUTION-WINDOW
+                )
+                (>= (get total-pool group-info)
+                    (/
+                        (* (get contribution-amount group-info)
+                            (get current-members group-info)
+                        )
+                        u2
+                    ))
+            )
+            false
+        )
+    )
+)
+
+;; Read-only function: Get contract statistics
+(define-read-only (get-contract-stats)
+    {
+        total-groups: (get-total-groups),
+        contract-fee-rate: (var-get contract-fee-rate),
+        max-group-size: MAX-GROUP-SIZE,
+        min-group-size: MIN-GROUP-SIZE,
+        blocks-per-week: BLOCKS-PER-WEEK,
+        contribution-window: CONTRIBUTION-WINDOW,
+    }
+)
+
+;; Read-only function: Get eligible members count for a group (simplified)
+(define-read-only (get-eligible-members-count (group-id uint))
+    (let ((group (map-get? groups group-id)))
+        (match group
+            group-info (let (
+                    (total-members (get current-members group-info))
+                    (current-round (get current-round group-info))
+                )
+                ;; Simple approximation: total members minus current round (assuming one payout per round)
+                (if (>= current-round total-members)
+                    u0
+                    (- total-members (- current-round u1))
+                )
+            )
+            u0
+        )
+    )
+)
+
+;; Administrative function: Update contract fee rate (only owner)
+(define-public (update-fee-rate (new-rate uint))
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-NOT-AUTHORIZED)
+        (asserts! (<= new-rate u1000) ERR-INVALID-AMOUNT) ;; Max 10% fee
+        (var-set contract-fee-rate new-rate)
+        (ok true)
+    )
+)
+
+;; Emergency function: Pause/unpause group (only owner)
+(define-public (emergency-pause-group (group-id uint))
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-NOT-AUTHORIZED)
+        (let ((group (unwrap! (map-get? groups group-id) ERR-NOT-FOUND)))
+            (asserts! (not (is-eq (get status group) GROUP-STATUS-COMPLETED))
+                ERR-GROUP-COMPLETED
+            )
+            (map-set groups group-id
+                (merge group { status: GROUP-STATUS-COMPLETED })
+            )
+            (ok true)
+        )
+    )
+)
