@@ -199,3 +199,181 @@
         (ok true)
     )
 )
+
+;; Public function: Make contribution for current round
+(define-public (contribute (group-id uint))
+    (let (
+            (group (unwrap! (map-get? groups group-id) ERR-NOT-FOUND))
+            (member-info (unwrap!
+                (map-get? group-members {
+                    group-id: group-id,
+                    member: tx-sender,
+                })
+                ERR-NOT-MEMBER
+            ))
+        )
+        (asserts! (is-eq (get status group) GROUP-STATUS-ACTIVE)
+            ERR-GROUP-NOT-ACTIVE
+        )
+        (asserts! (not (get has-received-payout member-info))
+            ERR-ALREADY-RECEIVED-PAYOUT
+        )
+        (asserts!
+            (< (get last-contribution-round member-info)
+                (get current-round group)
+            )
+            ERR-ALREADY-CONTRIBUTED
+        )
+
+        ;; Check if we're within the contribution window for this round
+        (let ((blocks-since-round-start (- stacks-block-height (get round-start-block group))))
+            (asserts! (< blocks-since-round-start CONTRIBUTION-WINDOW)
+                ERR-CONTRIBUTION-NOT-DUE
+            )
+        )
+
+        ;; Transfer contribution amount to contract
+        (try! (stx-transfer? (get contribution-amount group) tx-sender
+            (as-contract tx-sender)
+        ))
+
+        ;; Record contribution
+        (map-set round-contributions {
+            group-id: group-id,
+            round: (get current-round group),
+            member: tx-sender,
+        } {
+            amount: (get contribution-amount group),
+            contributed-at: stacks-block-height,
+        })
+
+        ;; Update member info
+        (map-set group-members {
+            group-id: group-id,
+            member: tx-sender,
+        }
+            (merge member-info {
+                total-contributed: (+ (get total-contributed member-info)
+                    (get contribution-amount group)
+                ),
+                last-contribution-round: (get current-round group),
+            })
+        )
+
+        ;; Update group total pool
+        (map-set groups group-id
+            (merge group { total-pool: (+ (get total-pool group) (get contribution-amount group)) })
+        )
+
+        (ok true)
+    )
+)
+
+;; Public function: Trigger payout for current round
+(define-public (trigger-payout (group-id uint))
+    (let (
+            (group (unwrap! (map-get? groups group-id) ERR-NOT-FOUND))
+            (current-round (get current-round group))
+            (total-members (get current-members group))
+        )
+        (asserts! (is-eq (get status group) GROUP-STATUS-ACTIVE)
+            ERR-GROUP-NOT-ACTIVE
+        )
+
+        ;; Check if enough time has passed since round start
+        (let ((blocks-since-round-start (- stacks-block-height (get round-start-block group))))
+            (asserts! (>= blocks-since-round-start CONTRIBUTION-WINDOW)
+                ERR-ROUND-NOT-READY
+            )
+        )
+
+        ;; Check if we have minimum contributions
+        (asserts!
+            (>= (get total-pool group)
+                (/ (* (get contribution-amount group) total-members) u2)
+            )
+            ERR-INSUFFICIENT-CONTRIBUTIONS
+        )
+
+        ;; Simple deterministic selection: use round number modulo total members
+        ;; This ensures each member gets exactly one payout in order
+        (let (
+                (selected-index (mod (- current-round u1) total-members))
+                (selected-member (unwrap!
+                    (map-get? group-member-list {
+                        group-id: group-id,
+                        index: selected-index,
+                    })
+                    ERR-NO-ELIGIBLE-MEMBERS
+                ))
+                (member-info (unwrap!
+                    (map-get? group-members {
+                        group-id: group-id,
+                        member: selected-member,
+                    })
+                    ERR-NOT-FOUND
+                ))
+            )
+            ;; Verify member hasn't received payout yet
+            (asserts! (not (get has-received-payout member-info))
+                ERR-ALREADY-RECEIVED-PAYOUT
+            )
+
+            ;; Calculate payout amount with fee deduction
+            (let (
+                    (total-payout (get total-pool group))
+                    (contract-fee (/ (* total-payout (var-get contract-fee-rate)) u10000))
+                    (net-payout (- total-payout contract-fee))
+                )
+                ;; Transfer net payout to selected member
+                (try! (as-contract (stx-transfer? net-payout tx-sender selected-member)))
+
+                ;; Transfer fee to contract owner
+                (if (> contract-fee u0)
+                    (try! (as-contract (stx-transfer? contract-fee tx-sender CONTRACT-OWNER)))
+                    true
+                )
+
+                ;; Record payout
+                (map-set payouts {
+                    group-id: group-id,
+                    round: current-round,
+                } {
+                    recipient: selected-member,
+                    amount: net-payout,
+                    paid-at: stacks-block-height,
+                })
+
+                ;; Mark member as having received payout
+                (map-set group-members {
+                    group-id: group-id,
+                    member: selected-member,
+                }
+                    (merge member-info { has-received-payout: true })
+                )
+
+                ;; Check completion - if we've done as many rounds as members, we're done
+                (if (>= current-round total-members)
+                    ;; Group completed
+                    (map-set groups group-id
+                        (merge group {
+                            current-round: (+ current-round u1),
+                            total-pool: u0,
+                            status: GROUP-STATUS-COMPLETED,
+                        })
+                    )
+                    ;; Continue to next round
+                    (map-set groups group-id
+                        (merge group {
+                            current-round: (+ current-round u1),
+                            total-pool: u0,
+                            round-start-block: stacks-block-height,
+                        })
+                    )
+                )
+
+                (ok selected-member)
+            )
+        )
+    )
+)
